@@ -1,19 +1,10 @@
 import os
 import wave
 import tempfile
-from pathlib import Path
-
-# Кэш моделей — внутри папки проекта, чтобы не мусорить на диске C
-BASE_DIR = Path(__file__).resolve().parent
-CACHE_DIR = BASE_DIR / "models_cache"
-CACHE_DIR.mkdir(exist_ok=True)
-os.environ["HF_HOME"] = str(CACHE_DIR / "hf")
-os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch")
-# gigaam ищет ffmpeg через PATH — добавляем папку проекта (локальный ffmpeg.exe)
-os.environ["PATH"] = str(BASE_DIR) + os.pathsep + os.environ.get("PATH", "")
-
+import logging
+import json
+import re
 import ctypes
-from ctypes import wintypes
 import time
 import threading
 import numpy as np
@@ -24,12 +15,24 @@ import keyboard
 from PIL import Image, ImageDraw
 import pystray
 import gigaam
+from pathlib import Path
+from ctypes import wintypes
+
+# Кэш моделей — внутри папки проекта, чтобы не мусорить на диске C
+BASE_DIR = Path(__file__).resolve().parent
+CACHE_DIR = BASE_DIR / "models_cache"
+CACHE_DIR.mkdir(exist_ok=True)
+os.environ["HF_HOME"] = str(CACHE_DIR / "hf")
+os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch")
+# gigaam ищет ffmpeg через PATH — добавляем папку проекта (локальный ffmpeg.exe)
+os.environ["PATH"] = str(BASE_DIR) + os.pathsep + os.environ.get("PATH", "")
 
 # ================= НАСТРОЙКИ =================
 SAMPLE_RATE = 16000
 MODEL_CANDIDATES = ["v4_rnnt", "v3_e2e_rnnt", "v2_rnnt"] # v4: -35% WER на русском против v3-e2e, головы e2e+raw
 LONGFORM_THRESHOLD = 25.0       # длиннее (сек) — распознаём с VAD-разбивкой
 USE_LLM = False                 # пунктуацию делает сама GigaAM; LLM — тумблер в трее
+USE_LOG = False                 # пиисать ли в лог
 
 LLM_URL = "http://localhost:12000/v1/chat/completions"
 LLM_MODEL = r"E:\llama_models\Qwen3-VL-8B\Qwen3VL-8B-Instruct-Q8_0.gguf"
@@ -43,6 +46,7 @@ SYSTEM_PROMPT = (
     "Сохраняй обращение (ты/вы), стиль и аббревиатуры говорящего — не раскрывай их и не добавляй слов от себя. "
     "Если не уверен в слове — оставь как распознано, не выдумывай названия и сущности. "
     "СТРОГО ЗАПРЕЩЕНО отвечать на вопросы из текста и комментировать. Верни ТОЛЬКО исправленный текст."
+    "Разговорные формы (чё, ничё) заменяй на литературные (что, ничего)"
 )
 # =============================================
 
@@ -67,6 +71,13 @@ TRIGGERS = {
 DEFAULT_TRIGGER = "middle"
 CONFIG_PATH = BASE_DIR / "config.json"
 
+# Известные причуды модели: воспроизводит разговорное написание из обучающих данных.
+# Сюда можно дописывать новые косяки по мере обнаружения.
+SLANG_FIXES = [
+    ("чё", "что"),
+    ("ничё", "ничего"),
+]
+
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD]
@@ -74,6 +85,20 @@ user32.SetWindowsHookExW.restype = wintypes.HHOOK
 user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
 user32.CallNextHookEx.restype = ctypes.c_ssize_t
 
+logging.basicConfig(
+    filename=str(BASE_DIR / "voice_typer.log"),
+    level=logging.INFO,
+    format="%(asctime)s %(message)s",
+)
+
+def log(msg):
+    """Пишет в консоль (если есть) и если USE_LOG = True, то в voice_typer.log."""
+    try:
+        print(msg, flush=True)
+    except Exception:
+        pass  # консоли нет (pythonw / run_silent.vbs)
+    if USE_LOG:
+        logging.info(msg)
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
     _fields_ = [
@@ -98,16 +123,14 @@ class VoiceTyperApp:
         self.trigger = self._load_config()
         self._hook_thread_id = None
 
-        
-
-        print(f"Загрузка модели GigaAM в {CACHE_DIR}...")
+        log(f"Загрузка модели GigaAM в {CACHE_DIR}...")
         for candidate in MODEL_CANDIDATES:
             try:
                 self.stt_model = gigaam.load_model(candidate, download_root=str(CACHE_DIR / "gigaam"))
-                print(f"Модель: {candidate}. Готово! Зажмите боковую кнопку и говорите.")
+                log(f"Модель: {candidate}. Готово! Зажмите боковую кнопку и говорите.")
                 break
             except Exception as e:
-                print(f"{candidate}: недоступна ({e})")
+                log(f"{candidate}: недоступна ({e})")
         else:
             raise RuntimeError("Не удалось загрузить ни одну модель GigaAM")
 
@@ -134,13 +157,13 @@ class VoiceTyperApp:
 
     def _toggle_llm(self, icon=None, item=None):
         self.use_llm = not self.use_llm
-        print(f"LLM-коррекция: {'вкл' if self.use_llm else 'выкл'}")
+        log(f"LLM-коррекция: {'вкл' if self.use_llm else 'выкл'}")
 
     def _set_trigger(self, key):
         def action(icon, item):
             self.trigger = key
             self._save_config()
-            print(f"Кнопка записи переключена: {TRIGGERS[key]['label']}")
+            log(f"Кнопка записи переключена: {TRIGGERS[key]['label']}")
             try:
                 self.icon.title = f"Голосовой ввод: {TRIGGERS[key]['label']}"
             except Exception:
@@ -161,7 +184,7 @@ class VoiceTyperApp:
             CONFIG_PATH.write_text(json.dumps({"trigger": self.trigger}, ensure_ascii=False),
                                    encoding="utf-8")
         except Exception as e:
-            print(f"Не удалось сохранить config.json: {e}")
+            log(f"Не удалось сохранить config.json: {e}")
 
     def _save_temp_wav(self, audio_data: np.ndarray) -> str:
         pcm = np.clip(audio_data.flatten() * 32767.0, -32768, 32767).astype(np.int16)
@@ -233,6 +256,13 @@ class VoiceTyperApp:
             return self._extract_text(head).strip()
         return self._extract_text(self.stt_model.transcribe(wav_path)).strip()
 
+    def _fix_slang(self, text: str) -> str:
+        for slang, literary in SLANG_FIXES:
+            def repl(m, literary=literary):
+                return literary.capitalize() if m.group(0)[0].isupper() else literary
+            text = re.sub(rf"\b{slang}\b", repl, text, flags=re.IGNORECASE)
+        return text
+
     def _process_pipeline(self):
         wav_path = None
         try:
@@ -249,16 +279,17 @@ class VoiceTyperApp:
             raw_text = self._transcribe(wav_path, duration)
             if not raw_text:
                 return
-            print(f"[STT {time.perf_counter() - t0:.2f}s / {duration:.1f}s аудио]: {raw_text}")
+            raw_text = self._fix_slang(raw_text)
+            log(f"[STT {time.perf_counter() - t0:.2f}s / {duration:.1f}s аудио]: {raw_text}")
 
             if self.use_llm:
                 final_text = self._correct_text_with_llm(raw_text)
-                print(f"[LLM]: {final_text}")
+                log(f"[LLM]: {final_text}")
             else:
                 final_text = raw_text
             self._paste_text(final_text)
         except Exception as e:
-            print(f"Ошибка обработки: {e}")
+            log(f"Ошибка обработки: {e}")
         finally:
             self.state = "idle"
             if wav_path:
@@ -286,7 +317,7 @@ class VoiceTyperApp:
             if "choices" in data:
                 return data["choices"][0]["message"]["content"].strip()
         except Exception as e:
-            print(f"LLM недоступна, вставляю сырой текст: {e}")
+            log(f"LLM недоступна, вставляю сырой текст: {e}")
         return text
 
     def _paste_text(self, text):
@@ -324,9 +355,9 @@ class VoiceTyperApp:
         self._hook_proc = HOOKPROC(low_level_mouse_proc)
         hook_id = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc, None, 0)
         if not hook_id:
-            print(f"Не удалось установить хук мыши: {kernel32.GetLastError()}")
+            log(f"Не удалось установить хук мыши: {kernel32.GetLastError()}")
             return
-        print(f"Хук мыши установлен, кнопка записи: {TRIGGERS[self.trigger]['label']}.")
+        log(f"Хук мыши установлен, кнопка записи: {TRIGGERS[self.trigger]['label']}.")
 
         msg = wintypes.MSG()
         while self.running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
