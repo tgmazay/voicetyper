@@ -27,8 +27,7 @@ import gigaam
 
 # ================= НАСТРОЙКИ =================
 SAMPLE_RATE = 16000
-GIGAAM_MODEL = "v4_rnnt"        # v4: -35% WER на русском против v3-e2e, головы e2e+raw
-FALLBACK_MODEL = "v3_e2e_rnnt"  # автооткат, если пакет gigaam ещё без v4
+MODEL_CANDIDATES = ["v4_rnnt", "v3_e2e_rnnt", "v2_rnnt"] # v4: -35% WER на русском против v3-e2e, головы e2e+raw
 LONGFORM_THRESHOLD = 25.0       # длиннее (сек) — распознаём с VAD-разбивкой
 USE_LLM = False                 # пунктуацию делает сама GigaAM; LLM — тумблер в трее
 
@@ -58,14 +57,14 @@ WM_XBUTTONDBLCLK = 0x020D
 
 # Варианты кнопки записи: коды событий + код кнопки в mouseData (None = не важен)
 TRIGGERS = {
-    "xbutton1": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
-                     code=0x0001, label="боковая «Назад»"),
-    "xbutton2": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
-                     code=0x0002, label="боковая «Вперёд»"),
     "middle":   dict(down=(WM_MBUTTONDOWN, WM_MBUTTONDBLCLK), up=(WM_MBUTTONUP,),
-                     code=None, label="средняя (блокирует новую вкладку!)"),
+                     code=None, label="Мышь: средняя (блокирует новую вкладку!)"),
+    "xbutton1": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
+                     code=0x0001, label="Мышь: боковая «Назад»"),
+    "xbutton2": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
+                     code=0x0002, label="Мышь: боковая «Вперёд»"),
 }
-DEFAULT_TRIGGER = "xbutton1"
+DEFAULT_TRIGGER = "middle"
 CONFIG_PATH = BASE_DIR / "config.json"
 
 user32 = ctypes.windll.user32
@@ -99,14 +98,18 @@ class VoiceTyperApp:
         self.trigger = self._load_config()
         self._hook_thread_id = None
 
-        print(f"Загрузка модели GigaAM ({GIGAAM_MODEL}) в {CACHE_DIR}...")
-        try:
-            self.stt_model = gigaam.load_model(GIGAAM_MODEL)
-        except Exception as e:
-            print(f"{GIGAAM_MODEL} недоступна ({e}).")
-            print(f"Откат на {FALLBACK_MODEL}. Обнови пакет: pip install -U gigaam")
-            self.stt_model = gigaam.load_model(FALLBACK_MODEL)
-        print(f"Готово! Зажмите кнопку ({TRIGGERS[self.trigger]['label']}) и говорите.")
+        
+
+        print(f"Загрузка модели GigaAM в {CACHE_DIR}...")
+        for candidate in MODEL_CANDIDATES:
+            try:
+                self.stt_model = gigaam.load_model(candidate, download_root=str(CACHE_DIR / "gigaam"))
+                print(f"Модель: {candidate}. Готово! Зажмите боковую кнопку и говорите.")
+                break
+            except Exception as e:
+                print(f"{candidate}: недоступна ({e})")
+        else:
+            raise RuntimeError("Не удалось загрузить ни одну модель GigaAM")
 
         self.icon = pystray.Icon(
             "VoiceTyper",
@@ -116,12 +119,12 @@ class VoiceTyperApp:
                 pystray.MenuItem(
                     "Кнопка записи",
                     pystray.Menu(
+                        pystray.MenuItem(TRIGGERS["middle"]["label"], self._set_trigger("middle"),
+                                         radio=True, checked=lambda item: self.trigger == "middle"),                    
                         pystray.MenuItem(TRIGGERS["xbutton1"]["label"], self._set_trigger("xbutton1"),
                                          radio=True, checked=lambda item: self.trigger == "xbutton1"),
                         pystray.MenuItem(TRIGGERS["xbutton2"]["label"], self._set_trigger("xbutton2"),
                                          radio=True, checked=lambda item: self.trigger == "xbutton2"),
-                        pystray.MenuItem(TRIGGERS["middle"]["label"], self._set_trigger("middle"),
-                                         radio=True, checked=lambda item: self.trigger == "middle"),
                     ),
                 ),
                 pystray.MenuItem("LLM-коррекция", self._toggle_llm, checked=lambda item: self.use_llm),
@@ -138,6 +141,10 @@ class VoiceTyperApp:
             self.trigger = key
             self._save_config()
             print(f"Кнопка записи переключена: {TRIGGERS[key]['label']}")
+            try:
+                self.icon.title = f"Голосовой ввод: {TRIGGERS[key]['label']}"
+            except Exception:
+                pass  # если версия pystray не умеет менять тултип на лету
         return action
 
     def _load_config(self):
@@ -319,7 +326,7 @@ class VoiceTyperApp:
         if not hook_id:
             print(f"Не удалось установить хук мыши: {kernel32.GetLastError()}")
             return
-        print("Хук мыши установлен, жми боковую кнопку.")
+        print(f"Хук мыши установлен, кнопка записи: {TRIGGERS[self.trigger]['label']}.")
 
         msg = wintypes.MSG()
         while self.running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
