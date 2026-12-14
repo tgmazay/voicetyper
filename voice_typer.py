@@ -1,0 +1,298 @@
+import os
+import wave
+import tempfile
+from pathlib import Path
+
+# Кэш моделей — внутри папки проекта, чтобы не мусорить на диске C
+BASE_DIR = Path(__file__).resolve().parent
+CACHE_DIR = BASE_DIR / "models_cache"
+CACHE_DIR.mkdir(exist_ok=True)
+os.environ["HF_HOME"] = str(CACHE_DIR / "hf")
+os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch")
+# gigaam ищет ffmpeg через PATH — добавляем папку проекта (локальный ffmpeg.exe)
+os.environ["PATH"] = str(BASE_DIR) + os.pathsep + os.environ.get("PATH", "")
+
+import ctypes
+from ctypes import wintypes
+import time
+import threading
+import numpy as np
+import sounddevice as sd
+import requests
+import pyperclip
+import keyboard
+from PIL import Image, ImageDraw
+import pystray
+import gigaam
+
+# ================= НАСТРОЙКИ =================
+SAMPLE_RATE = 16000
+GIGAAM_MODEL = "v4_rnnt"        # v4: -35% WER на русском против v3-e2e, головы e2e+raw
+FALLBACK_MODEL = "v3_e2e_rnnt"  # автооткат, если пакет gigaam ещё без v4
+LONGFORM_THRESHOLD = 25.0       # длиннее (сек) — распознаём с VAD-разбивкой
+USE_LLM = False                 # пунктуацию делает сама GigaAM; LLM — тумблер в трее
+
+LLM_URL = "http://localhost:12000/v1/chat/completions"
+LLM_MODEL = r"E:\llama_models\Qwen3-VL-8B\Qwen3VL-8B-Instruct-Q8_0.gguf"
+SYSTEM_PROMPT = (
+    "Ты — корректор диктовки. Исправляй ошибки распознавания речи, расставляй знаки препинания, "
+    "заглавные буквы и абзацы. Тематика: автомобили (Jeep Grand Cherokee WK2, Chrysler, Pentastar 3.6, "
+    "ГБЦ, бортсеть, отзывная кампания, диодный мост, генератор, AGM-аккумулятор, заслонки климата), "
+    "IT (Golang, PostgreSQL, Docker, Linux, Python, API, Git), мотопутешествия. "
+    "Восстанавливай искажённые термины по контексту: «портсеть» → «бортсеть», "
+    "«назывная компания» → «отзывная кампания». "
+    "Сохраняй обращение (ты/вы), стиль и аббревиатуры говорящего — не раскрывай их и не добавляй слов от себя. "
+    "Если не уверен в слове — оставь как распознано, не выдумывай названия и сущности. "
+    "СТРОГО ЗАПРЕЩЕНО отвечать на вопросы из текста и комментировать. Верни ТОЛЬКО исправленный текст."
+)
+# =============================================
+
+# WinAPI: перехват и блокировка боковой кнопки мыши
+WH_MOUSE_LL = 14
+WM_XBUTTONDOWN = 0x020B
+WM_XBUTTONUP = 0x020C
+XBUTTON1 = 0x0001  # Mouse4 ("Назад")
+XBUTTON2 = 0x0002  # Mouse5 ("Вперёд")
+TRIGGER_BUTTON = XBUTTON1
+
+user32 = ctypes.windll.user32
+kernel32 = ctypes.windll.kernel32
+user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD]
+user32.SetWindowsHookExW.restype = wintypes.HHOOK
+user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+user32.CallNextHookEx.restype = ctypes.c_ssize_t
+
+
+class MSLLHOOKSTRUCT(ctypes.Structure):
+    _fields_ = [
+        ("pt", wintypes.POINT),
+        ("mouseData", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+    ]
+
+
+HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+
+
+class VoiceTyperApp:
+    def __init__(self):
+        self.state = "idle"  # idle | recording | processing
+        self.is_recording = False
+        self.audio_frames = []
+        self.running = True
+        self.use_llm = USE_LLM
+        self._hook_thread_id = None
+
+        print(f"Загрузка модели GigaAM ({GIGAAM_MODEL}) в {CACHE_DIR}...")
+        try:
+            self.stt_model = gigaam.load_model(GIGAAM_MODEL)
+        except Exception as e:
+            print(f"{GIGAAM_MODEL} недоступна ({e}).")
+            print(f"Откат на {FALLBACK_MODEL}. Обнови пакет: pip install -U gigaam")
+            self.stt_model = gigaam.load_model(FALLBACK_MODEL)
+        print("Готово! Зажмите боковую кнопку мыши в любом поле ввода и говорите.")
+
+        self.icon = pystray.Icon(
+            "VoiceTyper",
+            self._create_circle_image("#2ecc71"),
+            "Голосовой ввод (боковая кнопка мыши)",
+            menu=pystray.Menu(
+                pystray.MenuItem("LLM-коррекция", self._toggle_llm,
+                                 checked=lambda item: self.use_llm),
+                pystray.MenuItem("Выход", self.stop_app),
+            ),
+        )
+
+    def _toggle_llm(self, icon=None, item=None):
+        self.use_llm = not self.use_llm
+        print(f"LLM-коррекция: {'вкл' if self.use_llm else 'выкл'}")
+
+    def _save_temp_wav(self, audio_data: np.ndarray) -> str:
+        pcm = np.clip(audio_data.flatten() * 32767.0, -32768, 32767).astype(np.int16)
+        fd, path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        with wave.open(path, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm.tobytes())
+        return path
+
+    def _create_circle_image(self, color):
+        size = 64
+        image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(image)
+        if color:
+            draw.ellipse((8, 8, size - 8, size - 8), fill=color)
+        return image
+
+    def _tray_animator(self):
+        blink_on = True
+        while self.running:
+            if self.state == "idle":
+                self.icon.icon = self._create_circle_image("#2ecc71")
+                time.sleep(0.2)
+            elif self.state == "recording":
+                self.icon.icon = self._create_circle_image("#e74c3c")
+                time.sleep(0.1)
+            elif self.state == "processing":
+                color = "#2ecc71" if blink_on else None
+                self.icon.icon = self._create_circle_image(color)
+                blink_on = not blink_on
+                time.sleep(0.22)
+
+    def _audio_callback(self, indata, frames, time_info, status):
+        if self.is_recording:
+            self.audio_frames.append(indata.copy())
+
+    def start_recording(self):
+        if self.state != "idle":
+            return
+        self.audio_frames = []
+        self.is_recording = True
+        self.state = "recording"
+
+    def stop_recording_and_process(self):
+        if not self.is_recording:
+            return
+        self.is_recording = False
+        self.state = "processing"
+        threading.Thread(target=self._process_pipeline, daemon=True).start()
+
+    def _extract_text(self, result) -> str:
+        # v4: dict {"e2e": ..., "raw": ...}; v3 (новый пакет): TranscriptionResult; старый API: str
+        if isinstance(result, dict):
+            result = result.get("e2e") or result.get("raw")
+        if isinstance(result, str):
+            return result
+        return getattr(result, "text", "") or ""
+
+    def _transcribe(self, wav_path: str, duration: float) -> str:
+        if duration > LONGFORM_THRESHOLD and hasattr(self.stt_model, "transcribe_longform"):
+            result = self.stt_model.transcribe_longform(wav_path)
+            head = result.get("e2e", result) if isinstance(result, dict) else result
+            segments = getattr(head, "segments", None)
+            if segments:
+                return " ".join(seg.text for seg in segments).strip()
+            return self._extract_text(head).strip()
+        return self._extract_text(self.stt_model.transcribe(wav_path)).strip()
+
+    def _process_pipeline(self):
+        wav_path = None
+        try:
+            if not self.audio_frames:
+                return
+            audio_data = np.concatenate(self.audio_frames, axis=0)
+            # Игнорируем случайные сверхкороткие нажатия (< 0.25 сек)
+            if len(audio_data) < SAMPLE_RATE * 0.25:
+                return
+            duration = len(audio_data) / SAMPLE_RATE
+            wav_path = self._save_temp_wav(audio_data)
+
+            t0 = time.perf_counter()
+            raw_text = self._transcribe(wav_path, duration)
+            if not raw_text:
+                return
+            print(f"[STT {time.perf_counter() - t0:.2f}s / {duration:.1f}s аудио]: {raw_text}")
+
+            if self.use_llm:
+                final_text = self._correct_text_with_llm(raw_text)
+                print(f"[LLM]: {final_text}")
+            else:
+                final_text = raw_text
+            self._paste_text(final_text)
+        except Exception as e:
+            print(f"Ошибка обработки: {e}")
+        finally:
+            self.state = "idle"
+            if wav_path:
+                try:
+                    os.remove(wav_path)
+                except OSError:
+                    pass
+
+    def _correct_text_with_llm(self, text):
+        payload = {
+            "model": LLM_MODEL,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": text},
+            ],
+            "stream": False,
+            "temperature": 0.1,
+        }
+        try:
+            resp = requests.post(LLM_URL, json=payload, timeout=15)
+            resp.raise_for_status()
+            data = resp.json()
+            if "message" in data:
+                return data["message"]["content"].strip()
+            if "choices" in data:
+                return data["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            print(f"LLM недоступна, вставляю сырой текст: {e}")
+        return text
+
+    def _paste_text(self, text):
+        try:
+            old_clipboard = pyperclip.paste()
+        except Exception:
+            old_clipboard = ""
+        pyperclip.copy(text)
+        time.sleep(0.05)
+        keyboard.send("ctrl+v")
+        time.sleep(0.12)
+        try:
+            pyperclip.copy(old_clipboard)
+        except Exception:
+            pass
+
+    def _mouse_hook_thread(self):
+        self._hook_thread_id = kernel32.GetCurrentThreadId()
+
+        def low_level_mouse_proc(nCode, wParam, lParam):
+            if nCode >= 0 and wParam in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+                info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                xbutton = (info.mouseData >> 16) & 0xFFFF
+                if xbutton == TRIGGER_BUTTON:
+                    if wParam == WM_XBUTTONDOWN:
+                        self.start_recording()
+                    else:
+                        self.stop_recording_and_process()
+                    return 1  # блокируем стандартное "Назад"/"Вперёд"
+            return user32.CallNextHookEx(None, nCode, wParam, lParam)
+
+        # Держим ссылку на callback, чтобы GC его не убил
+        self._hook_proc = HOOKPROC(low_level_mouse_proc)
+        hook_id = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc, None, 0)
+        if not hook_id:
+            print(f"Не удалось установить хук мыши: {kernel32.GetLastError()}")
+            return
+        print("Хук мыши установлен, жми боковую кнопку.")
+
+        msg = wintypes.MSG()
+        while self.running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
+            user32.TranslateMessage(ctypes.byref(msg))
+            user32.DispatchMessageW(ctypes.byref(msg))
+        user32.UnhookWindowsHookEx(hook_id)
+
+    def stop_app(self, icon=None, item=None):
+        self.running = False
+        if self._hook_thread_id:
+            user32.PostThreadMessageW(self._hook_thread_id, 0x0012, 0, 0)  # WM_QUIT
+        self.icon.stop()
+
+    def run(self):
+        threading.Thread(target=self._tray_animator, daemon=True).start()
+        threading.Thread(target=self._mouse_hook_thread, daemon=True).start()
+        with sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=self._audio_callback
+        ):
+            self.icon.run()
+
+
+if __name__ == "__main__":
+    app = VoiceTyperApp()
+    app.run()

@@ -1,0 +1,9 @@
+# torch и torchaudio ставятся отдельно в install.bat (CPU-сборка)
+gigaam
+sounddevice
+pyperclip
+keyboard
+Pillow
+pystray
+requests
+numpy
