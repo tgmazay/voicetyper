@@ -47,13 +47,26 @@ SYSTEM_PROMPT = (
 )
 # =============================================
 
-# WinAPI: перехват и блокировка боковой кнопки мыши
+# WinAPI: перехват и блокировка кнопок мыши
 WH_MOUSE_LL = 14
+WM_MBUTTONDOWN = 0x0207
+WM_MBUTTONUP = 0x0208
+WM_MBUTTONDBLCLK = 0x0209
 WM_XBUTTONDOWN = 0x020B
 WM_XBUTTONUP = 0x020C
-XBUTTON1 = 0x0001  # Mouse4 ("Назад")
-XBUTTON2 = 0x0002  # Mouse5 ("Вперёд")
-TRIGGER_BUTTON = XBUTTON1
+WM_XBUTTONDBLCLK = 0x020D
+
+# Варианты кнопки записи: коды событий + код кнопки в mouseData (None = не важен)
+TRIGGERS = {
+    "xbutton1": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
+                     code=0x0001, label="боковая «Назад»"),
+    "xbutton2": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
+                     code=0x0002, label="боковая «Вперёд»"),
+    "middle":   dict(down=(WM_MBUTTONDOWN, WM_MBUTTONDBLCLK), up=(WM_MBUTTONUP,),
+                     code=None, label="средняя (блокирует новую вкладку!)"),
+}
+DEFAULT_TRIGGER = "xbutton1"
+CONFIG_PATH = BASE_DIR / "config.json"
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -83,6 +96,7 @@ class VoiceTyperApp:
         self.audio_frames = []
         self.running = True
         self.use_llm = USE_LLM
+        self.trigger = self._load_config()
         self._hook_thread_id = None
 
         print(f"Загрузка модели GigaAM ({GIGAAM_MODEL}) в {CACHE_DIR}...")
@@ -92,15 +106,25 @@ class VoiceTyperApp:
             print(f"{GIGAAM_MODEL} недоступна ({e}).")
             print(f"Откат на {FALLBACK_MODEL}. Обнови пакет: pip install -U gigaam")
             self.stt_model = gigaam.load_model(FALLBACK_MODEL)
-        print("Готово! Зажмите боковую кнопку мыши в любом поле ввода и говорите.")
+        print(f"Готово! Зажмите кнопку ({TRIGGERS[self.trigger]['label']}) и говорите.")
 
         self.icon = pystray.Icon(
             "VoiceTyper",
             self._create_circle_image("#2ecc71"),
             "Голосовой ввод (боковая кнопка мыши)",
             menu=pystray.Menu(
-                pystray.MenuItem("LLM-коррекция", self._toggle_llm,
-                                 checked=lambda item: self.use_llm),
+                pystray.MenuItem(
+                    "Кнопка записи",
+                    pystray.Menu(
+                        pystray.MenuItem(TRIGGERS["xbutton1"]["label"], self._set_trigger("xbutton1"),
+                                         radio=True, checked=lambda item: self.trigger == "xbutton1"),
+                        pystray.MenuItem(TRIGGERS["xbutton2"]["label"], self._set_trigger("xbutton2"),
+                                         radio=True, checked=lambda item: self.trigger == "xbutton2"),
+                        pystray.MenuItem(TRIGGERS["middle"]["label"], self._set_trigger("middle"),
+                                         radio=True, checked=lambda item: self.trigger == "middle"),
+                    ),
+                ),
+                pystray.MenuItem("LLM-коррекция", self._toggle_llm, checked=lambda item: self.use_llm),
                 pystray.MenuItem("Выход", self.stop_app),
             ),
         )
@@ -108,6 +132,29 @@ class VoiceTyperApp:
     def _toggle_llm(self, icon=None, item=None):
         self.use_llm = not self.use_llm
         print(f"LLM-коррекция: {'вкл' if self.use_llm else 'выкл'}")
+
+    def _set_trigger(self, key):
+        def action(icon, item):
+            self.trigger = key
+            self._save_config()
+            print(f"Кнопка записи переключена: {TRIGGERS[key]['label']}")
+        return action
+
+    def _load_config(self):
+        try:
+            data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if data.get("trigger") in TRIGGERS:
+                return data["trigger"]
+        except Exception:
+            pass
+        return DEFAULT_TRIGGER
+
+    def _save_config(self):
+        try:
+            CONFIG_PATH.write_text(json.dumps({"trigger": self.trigger}, ensure_ascii=False),
+                                   encoding="utf-8")
+        except Exception as e:
+            print(f"Не удалось сохранить config.json: {e}")
 
     def _save_temp_wav(self, audio_data: np.ndarray) -> str:
         pcm = np.clip(audio_data.flatten() * 32767.0, -32768, 32767).astype(np.int16)
@@ -253,15 +300,17 @@ class VoiceTyperApp:
         self._hook_thread_id = kernel32.GetCurrentThreadId()
 
         def low_level_mouse_proc(nCode, wParam, lParam):
-            if nCode >= 0 and wParam in (WM_XBUTTONDOWN, WM_XBUTTONUP):
-                info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                xbutton = (info.mouseData >> 16) & 0xFFFF
-                if xbutton == TRIGGER_BUTTON:
-                    if wParam == WM_XBUTTONDOWN:
-                        self.start_recording()
-                    else:
-                        self.stop_recording_and_process()
-                    return 1  # блокируем стандартное "Назад"/"Вперёд"
+            if nCode >= 0:
+                t = TRIGGERS[self.trigger]
+                if wParam in t["down"] or wParam in t["up"]:
+                    info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
+                    code = (info.mouseData >> 16) & 0xFFFF
+                    if t["code"] is None or code == t["code"]:
+                        if wParam in t["down"]:
+                            self.start_recording()
+                        else:
+                            self.stop_recording_and_process()
+                        return 1
             return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
         # Держим ссылку на callback, чтобы GC его не убил

@@ -5,3 +5,4 @@ __pycache__/
 ffmpeg.exe
 ffmpeg.zip
 ffmpeg_tmp/
+config.json
