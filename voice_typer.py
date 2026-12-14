@@ -4,9 +4,9 @@ import tempfile
 import logging
 import json
 import re
-import ctypes
 import time
 import threading
+import sys
 import numpy as np
 import sounddevice as sd
 import requests
@@ -16,26 +16,36 @@ from PIL import Image, ImageDraw
 import pystray
 import gigaam
 from pathlib import Path
-from ctypes import wintypes
 
-# Кэш моделей — внутри папки проекта, чтобы не мусорить на диске C
+# Платформенный хук
+if sys.platform == "win32":
+    from hook_win import MouseHook, TRIGGERS, DEFAULT_TRIGGER
+else:
+    # Пока заглушка — добавим hook_mac на следующем шаге
+    raise NotImplementedError(f"Platform {sys.platform} not supported yet")
+
+# Кэш моделей
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "models_cache"
 CACHE_DIR.mkdir(exist_ok=True)
 os.environ["HF_HOME"] = str(CACHE_DIR / "hf")
 os.environ["TORCH_HOME"] = str(CACHE_DIR / "torch")
-# gigaam ищет ffmpeg через PATH — добавляем папку проекта (локальный ffmpeg.exe)
 os.environ["PATH"] = str(BASE_DIR) + os.pathsep + os.environ.get("PATH", "")
 
-# ================= НАСТРОЙКИ =================
+# Настройки
 SAMPLE_RATE = 16000
-MODEL_CANDIDATES = ["v4_rnnt", "v3_e2e_rnnt", "v2_rnnt"] # v4: -35% WER на русском против v3-e2e, головы e2e+raw
-LONGFORM_THRESHOLD = 25.0       # длиннее (сек) — распознаём с VAD-разбивкой
-USE_LLM = False                 # пунктуацию делает сама GigaAM; LLM — тумблер в трее
-USE_LOG = False                 # пиисать ли в лог
-
+MODEL_CANDIDATES = ["v4_rnnt", "v3_e2e_rnnt", "v2_rnnt"]
+LONGFORM_THRESHOLD = 25.0
+USE_LLM = False
 LLM_URL = "http://localhost:12000/v1/chat/completions"
 LLM_MODEL = r"E:\llama_models\Qwen3-VL-8B\Qwen3VL-8B-Instruct-Q8_0.gguf"
+CONFIG_PATH = BASE_DIR / "config.json"
+
+SLANG_FIXES = [
+    ("чё", "что"),
+    ("ничё", "ничего"),
+]
+
 SYSTEM_PROMPT = (
     "Ты — корректор диктовки. Исправляй ошибки распознавания речи, расставляй знаки препинания, "
     "заглавные буквы и абзацы. Тематика: автомобили (Jeep Grand Cherokee WK2, Chrysler, Pentastar 3.6, "
@@ -45,45 +55,9 @@ SYSTEM_PROMPT = (
     "«назывная компания» → «отзывная кампания». "
     "Сохраняй обращение (ты/вы), стиль и аббревиатуры говорящего — не раскрывай их и не добавляй слов от себя. "
     "Если не уверен в слове — оставь как распознано, не выдумывай названия и сущности. "
-    "СТРОГО ЗАПРЕЩЕНО отвечать на вопросы из текста и комментировать. Верни ТОЛЬКО исправленный текст."
+    "СТРОГО ЗАПРЕЩЕНО отвечать на вопросы из текста и комментировать. Верни ТОЛЬКО исправленный текст. "
     "Разговорные формы (чё, ничё) заменяй на литературные (что, ничего)"
 )
-# =============================================
-
-# WinAPI: перехват и блокировка кнопок мыши
-WH_MOUSE_LL = 14
-WM_MBUTTONDOWN = 0x0207
-WM_MBUTTONUP = 0x0208
-WM_MBUTTONDBLCLK = 0x0209
-WM_XBUTTONDOWN = 0x020B
-WM_XBUTTONUP = 0x020C
-WM_XBUTTONDBLCLK = 0x020D
-
-# Варианты кнопки записи: коды событий + код кнопки в mouseData (None = не важен)
-TRIGGERS = {
-    "middle":   dict(down=(WM_MBUTTONDOWN, WM_MBUTTONDBLCLK), up=(WM_MBUTTONUP,),
-                     code=None, label="Мышь: средняя (блокирует новую вкладку!)"),
-    "xbutton1": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
-                     code=0x0001, label="Мышь: боковая «Назад»"),
-    "xbutton2": dict(down=(WM_XBUTTONDOWN, WM_XBUTTONDBLCLK), up=(WM_XBUTTONUP,),
-                     code=0x0002, label="Мышь: боковая «Вперёд»"),
-}
-DEFAULT_TRIGGER = "middle"
-CONFIG_PATH = BASE_DIR / "config.json"
-
-# Известные причуды модели: воспроизводит разговорное написание из обучающих данных.
-# Сюда можно дописывать новые косяки по мере обнаружения.
-SLANG_FIXES = [
-    ("чё", "что"),
-    ("ничё", "ничего"),
-]
-
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD]
-user32.SetWindowsHookExW.restype = wintypes.HHOOK
-user32.CallNextHookEx.argtypes = [wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
-user32.CallNextHookEx.restype = ctypes.c_ssize_t
 
 logging.basicConfig(
     filename=str(BASE_DIR / "voice_typer.log"),
@@ -91,63 +65,59 @@ logging.basicConfig(
     format="%(asctime)s %(message)s",
 )
 
+
 def log(msg):
-    """Пишет в консоль (если есть) и если USE_LOG = True, то в voice_typer.log."""
     try:
         print(msg, flush=True)
     except Exception:
-        pass  # консоли нет (pythonw / run_silent.vbs)
-    if USE_LOG:
-        logging.info(msg)
-
-class MSLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("pt", wintypes.POINT),
-        ("mouseData", wintypes.DWORD),
-        ("flags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
-    ]
-
-
-HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        pass
+    logging.info(msg)
 
 
 class VoiceTyperApp:
     def __init__(self):
-        self.state = "idle"  # idle | recording | processing
+        self.state = "idle"
         self.is_recording = False
         self.audio_frames = []
         self.running = True
         self.use_llm = USE_LLM
         self.trigger = self._load_config()
-        self._hook_thread_id = None
 
         log(f"Загрузка модели GigaAM в {CACHE_DIR}...")
         for candidate in MODEL_CANDIDATES:
             try:
                 self.stt_model = gigaam.load_model(candidate, download_root=str(CACHE_DIR / "gigaam"))
-                log(f"Модель: {candidate}. Готово! Зажмите боковую кнопку и говорите.")
+                log(f"Модель: {candidate}. Готово! Зажмите кнопку и говорите.")
                 break
             except Exception as e:
                 log(f"{candidate}: недоступна ({e})")
         else:
             raise RuntimeError("Не удалось загрузить ни одну модель GigaAM")
 
+        self.mouse_hook = MouseHook(
+            on_down=self.start_recording,
+            on_up=self.stop_recording_and_process,
+            trigger_key=self.trigger,
+            log_fn=log,
+        )
+
         self.icon = pystray.Icon(
             "VoiceTyper",
             self._create_circle_image("#2ecc71"),
-            "Голосовой ввод (боковая кнопка мыши)",
+            "Голосовой ввод",
             menu=pystray.Menu(
                 pystray.MenuItem(
                     "Кнопка записи",
                     pystray.Menu(
-                        pystray.MenuItem(TRIGGERS["middle"]["label"], self._set_trigger("middle"),
-                                         radio=True, checked=lambda item: self.trigger == "middle"),                    
-                        pystray.MenuItem(TRIGGERS["xbutton1"]["label"], self._set_trigger("xbutton1"),
-                                         radio=True, checked=lambda item: self.trigger == "xbutton1"),
-                        pystray.MenuItem(TRIGGERS["xbutton2"]["label"], self._set_trigger("xbutton2"),
-                                         radio=True, checked=lambda item: self.trigger == "xbutton2"),
+                        *[
+                            pystray.MenuItem(
+                                TRIGGERS[k]["label"],
+                                self._set_trigger(k),
+                                radio=True,
+                                checked=lambda item, key=k: self.trigger == key,
+                            )
+                            for k in TRIGGERS
+                        ]
                     ),
                 ),
                 pystray.MenuItem("LLM-коррекция", self._toggle_llm, checked=lambda item: self.use_llm),
@@ -162,12 +132,9 @@ class VoiceTyperApp:
     def _set_trigger(self, key):
         def action(icon, item):
             self.trigger = key
+            self.mouse_hook.set_trigger(key)
             self._save_config()
             log(f"Кнопка записи переключена: {TRIGGERS[key]['label']}")
-            try:
-                self.icon.title = f"Голосовой ввод: {TRIGGERS[key]['label']}"
-            except Exception:
-                pass  # если версия pystray не умеет менять тултип на лету
         return action
 
     def _load_config(self):
@@ -239,7 +206,6 @@ class VoiceTyperApp:
         threading.Thread(target=self._process_pipeline, daemon=True).start()
 
     def _extract_text(self, result) -> str:
-        # v4: dict {"e2e": ..., "raw": ...}; v3 (новый пакет): TranscriptionResult; старый API: str
         if isinstance(result, dict):
             result = result.get("e2e") or result.get("raw")
         if isinstance(result, str):
@@ -269,19 +235,16 @@ class VoiceTyperApp:
             if not self.audio_frames:
                 return
             audio_data = np.concatenate(self.audio_frames, axis=0)
-            # Игнорируем случайные сверхкороткие нажатия (< 0.25 сек)
             if len(audio_data) < SAMPLE_RATE * 0.25:
                 return
             duration = len(audio_data) / SAMPLE_RATE
             wav_path = self._save_temp_wav(audio_data)
-
             t0 = time.perf_counter()
             raw_text = self._transcribe(wav_path, duration)
             if not raw_text:
                 return
             raw_text = self._fix_slang(raw_text)
             log(f"[STT {time.perf_counter() - t0:.2f}s / {duration:.1f}s аудио]: {raw_text}")
-
             if self.use_llm:
                 final_text = self._correct_text_with_llm(raw_text)
                 log(f"[LLM]: {final_text}")
@@ -334,46 +297,14 @@ class VoiceTyperApp:
         except Exception:
             pass
 
-    def _mouse_hook_thread(self):
-        self._hook_thread_id = kernel32.GetCurrentThreadId()
-
-        def low_level_mouse_proc(nCode, wParam, lParam):
-            if nCode >= 0:
-                t = TRIGGERS[self.trigger]
-                if wParam in t["down"] or wParam in t["up"]:
-                    info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
-                    code = (info.mouseData >> 16) & 0xFFFF
-                    if t["code"] is None or code == t["code"]:
-                        if wParam in t["down"]:
-                            self.start_recording()
-                        else:
-                            self.stop_recording_and_process()
-                        return 1
-            return user32.CallNextHookEx(None, nCode, wParam, lParam)
-
-        # Держим ссылку на callback, чтобы GC его не убил
-        self._hook_proc = HOOKPROC(low_level_mouse_proc)
-        hook_id = user32.SetWindowsHookExW(WH_MOUSE_LL, self._hook_proc, None, 0)
-        if not hook_id:
-            log(f"Не удалось установить хук мыши: {kernel32.GetLastError()}")
-            return
-        log(f"Хук мыши установлен, кнопка записи: {TRIGGERS[self.trigger]['label']}.")
-
-        msg = wintypes.MSG()
-        while self.running and user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
-            user32.TranslateMessage(ctypes.byref(msg))
-            user32.DispatchMessageW(ctypes.byref(msg))
-        user32.UnhookWindowsHookEx(hook_id)
-
     def stop_app(self, icon=None, item=None):
         self.running = False
-        if self._hook_thread_id:
-            user32.PostThreadMessageW(self._hook_thread_id, 0x0012, 0, 0)  # WM_QUIT
+        self.mouse_hook.stop()
         self.icon.stop()
 
     def run(self):
         threading.Thread(target=self._tray_animator, daemon=True).start()
-        threading.Thread(target=self._mouse_hook_thread, daemon=True).start()
+        threading.Thread(target=self.mouse_hook.start, args=(lambda: self.running,), daemon=True).start()
         with sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=self._audio_callback
         ):
