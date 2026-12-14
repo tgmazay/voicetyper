@@ -1,5 +1,5 @@
 # torch и torchaudio ставятся отдельно в install.bat (CPU-сборка)
-gigaam
+gigaam @ https://github.com/salute-developers/GigaAM/archive/refs/heads/main.zip
 sounddevice
 pyperclip
 keyboard
