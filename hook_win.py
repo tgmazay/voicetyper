@@ -115,6 +115,7 @@ class MouseHook:
                 t = TRIGGERS.get(self.trigger_key, {})
                 if "vk" in t:
                     info = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    # синтетика (наши F24/Ctrl+V, чужие макросы) не трогает триггер
                     if info.flags & LLKHF_INJECTED:
                         return user32.CallNextHookEx(None, nCode, wParam, lParam)
                     is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)

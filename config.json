@@ -11,6 +11,8 @@
   "llm_url": "http://localhost:12000/v1/chat/completions",
   "llm_model": "E:\\llama_models\\Qwen3-VL-8B\\Qwen3VL-8B-Instruct-Q8_0.gguf",
   "use_log": false,
+  "max_record_seconds": 3600,
+  "min_free_mb": 50,
   "slang_fixes": [
     [
       "чё",

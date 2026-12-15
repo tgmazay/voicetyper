@@ -2,6 +2,7 @@ __pycache__/
 models_cache/
 venv/
 VoiceTyper.app/
+tmp/
 *.pyc
 ffmpeg.exe
 ffmpeg.zip

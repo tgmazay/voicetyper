@@ -46,6 +46,10 @@ else:
 BASE_DIR = Path(__file__).resolve().parent
 CACHE_DIR = BASE_DIR / "models_cache"
 CACHE_DIR.mkdir(exist_ok=True)
+
+TMP_DIR = BASE_DIR / "tmp"
+TMP_DIR.mkdir(exist_ok=True)
+
 PID_FILE = BASE_DIR / "voice_typer.pid"
 
 def ensure_single_instance():
@@ -77,8 +81,10 @@ DEFAULT_CONFIG = {
     "longform_threshold": 25.0,
     "use_llm": False,
     "llm_url": "http://localhost:12000/v1/chat/completions",
-    "llm_model": r"E:\llama_models\Qwen3-VL-8B\Qwen3VL-8B-Instruct-Q8_0.gguf",
+    "llm_model": r"Qwen3VL-8B-Instruct-Q8_0.gguf",
     "use_log": False,
+    "max_record_seconds": 900,
+    "min_free_mb": 50,    
     "slang_fixes": [
         ["чё", "что"],
         ["ничё", "ничего"],
@@ -273,6 +279,8 @@ class VoiceTyperApp:
         self.config = CONFIG
         self.use_llm = self.config["use_llm"]
         self.trigger = self.config["trigger"]
+        self._recorded_samples = 0
+        self._guard_samples = 0
 
         ffmpeg_path = shutil.which("ffmpeg")
         if ffmpeg_path:
@@ -352,7 +360,7 @@ class VoiceTyperApp:
 
     def _save_temp_wav(self, audio_data: np.ndarray) -> str:
         pcm = np.clip(audio_data.flatten() * 32767.0, -32768, 32767).astype(np.int16)
-        fd, path = tempfile.mkstemp(suffix=".wav")
+        fd, path = tempfile.mkstemp(suffix=".wav", dir=str(TMP_DIR))
         os.close(fd)
         with wave.open(path, "wb") as wf:
             wf.setnchannels(1)
@@ -396,19 +404,32 @@ class VoiceTyperApp:
                 blink_on = not blink_on
                 time.sleep(0.22)
 
-    def _on_tray_ready(self, icon):
-        icon.visible = True
-        threading.Thread(target=self._tray_animator, daemon=True).start()
-        threading.Thread(target=self.mouse_hook.start, args=(lambda: self.running,), daemon=True).start()
-
     def _audio_callback(self, indata, frames, time_info, status):
-        if self.is_recording:
-            self.audio_frames.append(indata.copy())
+        if not self.is_recording:
+            return
+        self.audio_frames.append(indata.copy())
+        sr = self.config["sample_rate"]
+        self._recorded_samples += len(indata)
+        self._guard_samples += len(indata)
+        # RAM: предел собственного буфера — по достижении распознаём и ВСТАВЛЯЕМ
+        if self._recorded_samples >= self.config["max_record_seconds"] * sr:
+            log("Лимит записи достигнут — распознаю и вставляю накопленное")
+            self.stop_recording_and_process()   # без cancel → пойдёт в пайплайн и вставится
+            return
+        # Диск: раз в ~5 с — тут по-прежнему отмена (писать всё равно некуда)
+        if self._guard_samples >= sr * 5:
+            self._guard_samples = 0
+            free_mb = shutil.disk_usage(TMP_DIR).free / (1024 * 1024)
+            if free_mb < self.config["min_free_mb"]:
+                log(f"Мало места на диске проекта ({free_mb:.0f} МБ) — отменяю запись")
+                self.stop_recording_and_process(cancel=True)
 
     def start_recording(self):
         if self.state != "idle":
             return
         self.audio_frames = []
+        self._recorded_samples = 0
+        self._guard_samples = 0
         self.is_recording = True
         self.state = "recording"
 
@@ -458,6 +479,11 @@ class VoiceTyperApp:
             if len(audio_data) < sample_rate * 0.25:
                 return
             duration = len(audio_data) / sample_rate
+            need_mb = (len(audio_data) * 2) / (1024 * 1024)   # int16 mono
+            free_mb = shutil.disk_usage(TMP_DIR).free / (1024 * 1024)
+            if free_mb < need_mb + self.config["min_free_mb"]:
+                log(f"Мало места: свободно {free_mb:.0f} МБ, нужно ~{need_mb:.0f} + запас. Пропускаю.")
+                return   # finally вернёт state=idle            
             wav_path = self._save_temp_wav(audio_data)
             t0 = time.perf_counter()
             raw_text = self._transcribe(wav_path, duration)
@@ -550,5 +576,10 @@ class VoiceTyperApp:
 
 if __name__ == "__main__":
     ensure_single_instance()
+
+    # на старте (после ensure_single_instance) сносим осиротевшие WAV от прошлых крашей
+    for f in TMP_DIR.glob("*.wav"):
+        f.unlink(missing_ok=True)
+
     app = VoiceTyperApp()
     app.run()
