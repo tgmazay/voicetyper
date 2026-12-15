@@ -1,9 +1,10 @@
-venv/
-models_cache/
 __pycache__/
+models_cache/
+venv/
+VoiceTyper.app/
 *.pyc
 ffmpeg.exe
 ffmpeg.zip
 ffmpeg_tmp/
-config.json
 voice_typer.log
+.DS_Store
