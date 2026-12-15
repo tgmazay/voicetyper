@@ -7,4 +7,5 @@ ffmpeg.exe
 ffmpeg.zip
 ffmpeg_tmp/
 voice_typer.log
+voice_typer.pid
 .DS_Store
