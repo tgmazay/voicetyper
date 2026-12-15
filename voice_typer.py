@@ -32,9 +32,8 @@ from PIL import Image, ImageDraw
 
 # Платформенный хук, вставка и трей
 if sys.platform == "win32":
-    import keyboard
     import pystray
-    from hook_win import MouseHook, TRIGGERS, DEFAULT_TRIGGER
+    from hook_win import MouseHook, TRIGGERS, DEFAULT_TRIGGER, paste_ctrl_v
 elif sys.platform == "darwin":
     import AppKit
     import Foundation
@@ -512,7 +511,7 @@ class VoiceTyperApp:
         pyperclip.copy(text)
         time.sleep(0.05)
         if sys.platform == "win32":
-            keyboard.send("ctrl+v")
+            paste_ctrl_v()
         elif sys.platform == "darwin":
             paste_cmd_v()
         time.sleep(0.15)

@@ -17,7 +17,12 @@ WM_KEYUP = 0x0101
 WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 
-VK_LMENU = 0xA4  # Левый Alt
+VK_LMENU = 0xA4   # Левый Alt
+VK_CONTROL = 0x11
+VK_V = 0x56
+VK_F24 = 0x87     # Неиспользуемая клавиша, чтобы сбить активацию меню по Alt
+KEYEVENTF_KEYUP = 0x0002
+LLKHF_INJECTED = 0x10  # флаг синтетического события в KBDLLHOOKSTRUCT.flags
 
 MOUSE_TRIGGERS = {
     "middle":   dict(down=(WM_MBUTTONDOWN, WM_MBUTTONDBLCLK), up=(WM_MBUTTONUP,),
@@ -34,6 +39,14 @@ KEY_TRIGGERS = {
 
 TRIGGERS = {**MOUSE_TRIGGERS, **KEY_TRIGGERS}
 DEFAULT_TRIGGER = "middle"
+
+def paste_ctrl_v():
+    """Отправляет Ctrl+V через WinAPI независимо от раскладки и сбрасывает залипший Alt."""
+    user32.keybd_event(VK_LMENU, 0, KEYEVENTF_KEYUP, 0)
+    user32.keybd_event(VK_CONTROL, 0, 0, 0)
+    user32.keybd_event(VK_V, 0, 0, 0)
+    user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -102,6 +115,8 @@ class MouseHook:
                 t = TRIGGERS.get(self.trigger_key, {})
                 if "vk" in t:
                     info = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+                    if info.flags & LLKHF_INJECTED:
+                        return user32.CallNextHookEx(None, nCode, wParam, lParam)
                     is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN)
                     is_up = wParam in (WM_KEYUP, WM_SYSKEYUP)
 
@@ -109,8 +124,12 @@ class MouseHook:
                         if is_down and not self._is_recording() and not self._combo_cancelled:
                             self.on_down()
                         elif is_up:
+                            was_recording = self._is_recording()
                             self._combo_cancelled = False
-                            if self._is_recording():
+                            if was_recording:
+                                # Подавляем активацию системного меню окна от одиночного Alt
+                                user32.keybd_event(VK_F24, 0, 0, 0)
+                                user32.keybd_event(VK_F24, 0, KEYEVENTF_KEYUP, 0)
                                 self.on_up()
                     elif is_down and t.get("cancel_on_combo") and self._is_recording():
                         # Нажали другую клавишу (например Alt+Tab) — отменяем запись

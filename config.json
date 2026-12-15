@@ -1,5 +1,5 @@
 {
-  "trigger": "loption",
+  "trigger": "middle",
   "sample_rate": 16000,
   "model_candidates": [
     "v4_rnnt",
